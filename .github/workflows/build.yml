@@ -1,0 +1,339 @@
+name: Build images
+
+on:
+  schedule:
+    - cron: "53 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: javulticat/gitlab-runner-android
+  PLATFORMS: linux/amd64,linux/arm64
+  UBUNTU_RELEASES: jammy noble resolute
+  DEFAULT_UBUNTU: resolute
+  MIN_JAVA: 17
+  RUNNER_LINES: 3
+  GRACE_DAYS: 7
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      git-lfs-version: ${{ steps.plan.outputs.git-lfs-version }}
+    steps:
+      - &login
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Plan builds
+        id: plan
+        # An explicit shell adds pipefail.
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DOCKERHUB_USERNAME: ${{ vars.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -u
+          work=$(mktemp -d)
+          registry=https://registry-1.docker.io/v2
+          hub=https://hub.docker.com/v2/repositories
+          android_cli_url=https://dl.google.com/android/cli
+          accept='Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json'
+
+          fetch() {
+            curl -sS --retry 3 "$@"
+          }
+
+          fetch -f https://api.adoptium.net/v3/info/available_releases > "$work/java.json"
+          # Docker builds eclipse-temurin from this file. It lists only the tags that are maintained.
+          gh api repos/docker-library/official-images/contents/library/eclipse-temurin \
+            -H 'Accept: application/vnd.github.raw+json' > "$work/temurin.txt"
+          gh api 'repos/docker-library/official-images/commits?path=library/eclipse-temurin&per_page=1' \
+            > "$work/temurin-commit.json"
+          fetch -f "$android_cli_url/latest/debian/dists/stable/main/binary-amd64/Packages" \
+            > "$work/packages.txt"
+          fetch -f "$android_cli_url/latest/debian/dists/stable/Release" > "$work/release.txt"
+          fetch -f 'https://gitlab.com/api/v4/projects/gitlab-org%2Fgitlab-runner/releases?per_page=100' \
+            > "$work/runner.json"
+          git_lfs=$(gh api repos/git-lfs/git-lfs/releases/latest --jq '.tag_name | ltrimstr("v")')
+
+          # The image set: each Java and Ubuntu pair that Temurin maintains, for LTS lines from
+          # MIN_JAVA and the newest line, with the newest Android CLI, on each of the newest
+          # runner lines.
+          jq -n \
+            --slurpfile java "$work/java.json" \
+            --rawfile temurin "$work/temurin.txt" \
+            --slurpfile commit "$work/temurin-commit.json" \
+            --rawfile packages "$work/packages.txt" \
+            --rawfile release "$work/release.txt" \
+            --slurpfile runner "$work/runner.json" \
+            --arg image "$IMAGE" \
+            --arg platforms "$PLATFORMS" \
+            --arg ubuntus "$UBUNTU_RELEASES" \
+            --arg default "$DEFAULT_UBUNTU" \
+            --arg min "$MIN_JAVA" \
+            --arg lines "$RUNNER_LINES" \
+            --arg grace "$GRACE_DAYS" '
+            def stable: test("^v[0-9]+\\.[0-9]+\\.[0-9]+$");
+            def parts: ltrimstr("v") | split(".") | map(tonumber);
+            def dotted: map(tostring) | join(".");
+            # A block of "Key: value" lines as an object.
+            def fields: [splits("\n") | capture("^(?<key>[A-Za-z0-9-]+): (?<value>.*)$")] | from_entries;
+            def blocks: split("\n\n") | map(fields);
+
+            (now - ($grace | tonumber) * 86400) as $cutoff
+            | ($ubuntus | split(" ") | map(select(. != ""))) as $ubuntus
+            # The official-images file names arm64 as arm64v8.
+            | ($platforms | split(",") | map(split("/")[1] | if . == "arm64" then "arm64v8" else . end))
+              as $arches
+            | ($temurin | blocks) as $entries
+            | ($entries | map(select(has("Tags") | not)) | add) as $defaults
+            | [ $entries[]
+                | select(has("Tags"))
+                | (.Architectures // $defaults.Architectures // "amd64" | split(", ")) as $built
+                | (.Tags | split(", ")) as $tags
+                | $tags[]
+                | capture("^(?<line>[0-9]+)-jdk-(?<ubuntu>[a-z]+)$")
+                | select(.ubuntu | IN($ubuntus[]))
+                | select($arches | all(IN($built[])))
+                | "-jdk-\(.ubuntu)" as $suffix
+                | {
+                    line: (.line | tonumber),
+                    ubuntu,
+                    versions: ([$tags[] | select(endswith($suffix)) | rtrimstr($suffix)] - [.line])
+                  } ]
+              as $maintained
+            | ($java[0].available_lts_releases | map(select(. >= ($min | tonumber)))) as $lts
+            | ($maintained | map(.line) | max) as $newest
+            | [ $maintained[]
+                | select(.line | IN($lts[], $newest))
+                | if (.versions | length) != 1 then
+                    error("eclipse-temurin \(.line)-jdk-\(.ubuntu) has \(.versions | length) version tags")
+                  else . end
+                | {line, ubuntu, version: .versions[0]} ]
+              as $pairs
+            | ( [$pairs[] | select(.line | IN($lts[]))]
+                | group_by(.ubuntu)
+                | map({key: .[0].ubuntu, value: (map(.line) | max)})
+                | from_entries ) as $newest_lts
+            | if $newest_lts == {} then
+                error("Temurin maintains no LTS line from Java \($min)")
+              else . end
+            | [$packages | blocks[] | select(.Package == "android-cli") | .Version] as $cli_versions
+            | if ($cli_versions | length) == 0
+                or ($cli_versions | all(test("^[0-9]+(\\.[0-9]+)+$")) | not) then
+                error("The Android CLI versions are not dotted numbers: \($cli_versions)")
+              else . end
+            | ($cli_versions | max_by(split(".") | map(tonumber))) as $cli
+            | {
+                base: ($commit[0][0].commit.committer.date | fromdateiso8601 < $cutoff),
+                cli: ( $release | fields | .Date
+                       | strptime("%a, %d %b %Y %H:%M:%S UTC") | mktime < $cutoff )
+              } as $overdue
+            | [ $runner[0][]
+                | select((.tag_name | stable) and (.upcoming_release | not))
+                | {
+                    parts: (.tag_name | parts),
+                    # jq cannot parse fractional seconds.
+                    overdue: (.released_at | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601 < $cutoff)
+                  } ]
+              | group_by(.parts[:2]) | map(max_by(.parts)) | .[-($lines | tonumber):] as $runners
+            | ($runners | last | .parts) as $top
+            | [ $pairs[] as $p
+                | $runners[] as $r
+                | "java\($p.version)-android\($cli)-runner\($r.parts | dotted)-\($p.ubuntu)" as $tag
+                | ( [$p.version, ($p.line | tostring)]
+                    + (if $p.line == $newest_lts[$p.ubuntu] then ["lts"] else [] end) ) as $moving
+                | {
+                    tag: $tag,
+                    java: $p.version,
+                    ubuntu: $p.ubuntu,
+                    "android-cli": $cli,
+                    runner: ($r.parts | dotted),
+                    overdue: ($overdue + {runner: $r.overdue}),
+                    # The fixed tag is last: if a push stops partway, the tag is absent and
+                    # the next run builds the image again.
+                    tags: (
+                      ( if $r.parts == $top then
+                          ($moving | map("\(.)-\($p.ubuntu)"))
+                          + ( if $p.ubuntu == $default then
+                                $moving + (if $p.line == $newest then ["latest"] else [] end)
+                              else [] end )
+                        else [] end ) + [$tag]
+                      | map("\($image):\(.)") | join("\n")
+                    )
+                  } ]
+          ' > "$work/images.json"
+
+          if ! jq -e 'length > 0' "$work/images.json" > /dev/null; then
+            echo "::error::The upstream data gave an empty image set."
+            exit 1
+          fi
+          android_cli=$(jq -r '.[0]["android-cli"]' "$work/images.json")
+
+          token() {
+            fetch -f ${DOCKERHUB_TOKEN:+--user "$DOCKERHUB_USERNAME:$DOCKERHUB_TOKEN"} \
+              "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$1:pull" \
+              | jq -r .token
+          }
+          image_token=$(token "$IMAGE")
+          arches=$(jq -rn --arg platforms "$PLATFORMS" \
+            '$platforms | split(",") | map(split("/")[1]) | join(" ")')
+
+          unexpected() {
+            echo "::error::$1 answered HTTP $2."
+            exit 1
+          }
+
+          # Run a check one time per run and keep its answer.
+          once() {
+            local answer=$work/$1
+            shift
+            if [ ! -e "$answer" ]; then
+              if "$@"; then echo yes > "$answer"; else echo no > "$answer"; fi
+            fi
+            [ "$(cat "$answer")" = yes ]
+          }
+
+          published() {
+            local code
+            code=$(fetch -o /dev/null -I -w '%{http_code}' \
+              -H "Authorization: Bearer $image_token" -H "$accept" \
+              "$registry/$IMAGE/manifests/$1")
+            case $code in
+              200) return 0 ;;
+              404) return 1 ;;
+              *) unexpected "$IMAGE:$1" "$code" ;;
+            esac
+          }
+
+          # The Docker Hub API gives the platforms and does not count as a pull.
+          base_ready() {
+            local code ready=0
+            code=$(fetch -o "$work/base.json" -w '%{http_code}' \
+              "$hub/library/eclipse-temurin/tags/$1-jdk-$2")
+            case $code in
+              200)
+                jq -e --arg platforms "$PLATFORMS" '
+                  [.images[] | "\(.os)/\(.architecture)"] as $have
+                  | $platforms | split(",") | all(IN($have[]))
+                ' "$work/base.json" > /dev/null || ready=$?
+                # jq exits with 0 for true and 1 for false.
+                case $ready in
+                  0 | 1) return "$ready" ;;
+                  *) unexpected "eclipse-temurin:$1-jdk-$2" "200 with an unreadable body" ;;
+                esac
+                ;;
+              404) return 1 ;;
+              *) unexpected "eclipse-temurin:$1-jdk-$2" "$code" ;;
+            esac
+          }
+
+          android_cli_ready() {
+            local arch code url
+            for arch in $arches; do
+              # Google names amd64 as x86_64.
+              url=$android_cli_url/$1/linux_${arch/amd64/x86_64}/android-cli
+              code=$(fetch -o /dev/null -I -w '%{http_code}' "$url")
+              case $code in
+                200) ;;
+                404) return 1 ;;
+                *) unexpected "$url" "$code" ;;
+              esac
+            done
+          }
+
+          runner_ready() {
+            local arch code url
+            for arch in $arches; do
+              url=https://gitlab-runner-downloads.s3.amazonaws.com/v$1/binaries/gitlab-runner-linux-$arch
+              code=$(fetch -o /dev/null -I -w '%{http_code}' "$url")
+              case $code in
+                200) ;;
+                # S3 answers 403 for an object that does not exist.
+                403 | 404) return 1 ;;
+                *) unexpected "$url" "$code" ;;
+              esac
+            done
+          }
+
+          # A missing input holds a build back only during the grace period. After that
+          # the build runs and fails with the real error.
+          : > "$work/planned"
+          rows=''
+          while IFS=$'\t' read -r tag java ubuntu runner base_overdue cli_overdue runner_overdue; do
+            if published "$tag"; then
+              continue
+            fi
+            if [ "$base_overdue" = false ] \
+              && ! once "base-$java-$ubuntu" base_ready "$java" "$ubuntu"; then
+              reason="eclipse-temurin:$java-jdk-$ubuntu is not published for $PLATFORMS"
+            elif [ "$cli_overdue" = false ] \
+              && ! once android-cli android_cli_ready "$android_cli"; then
+              reason="Android CLI $android_cli binaries are not published"
+            elif [ "$runner_overdue" = false ] \
+              && ! once "runner-$runner" runner_ready "$runner"; then
+              reason="GitLab Runner v$runner binaries are not published"
+            else
+              echo "$tag" >> "$work/planned"
+              rows+="| \`$tag\` | build |"$'\n'
+              continue
+            fi
+            echo "::warning title=Build held back::$tag: $reason"
+            rows+="| \`$tag\` | held back: $reason |"$'\n'
+          done < <(jq -r '
+            .[] | [.tag, .java, .ubuntu, .runner, .overdue.base, .overdue.cli, .overdue.runner] | @tsv
+          ' "$work/images.json")
+
+          builds=$(jq -c --rawfile planned "$work/planned" '
+            ($planned | split("\n")) as $tags | map(select(.tag | IN($tags[])) | del(.overdue))
+          ' "$work/images.json")
+          {
+            echo "builds=$builds"
+            echo "git-lfs-version=$git_lfs"
+          } >> "${GITHUB_OUTPUT:-/dev/stdout}"
+          {
+            echo "$(jq length "$work/images.json") images in the set." \
+              "Android CLI $android_cli. Git LFS $git_lfs."
+            if [ -n "$rows" ]; then
+              printf '\n| Image | Action |\n| --- | --- |\n%s' "$rows"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY:-/dev/stdout}"
+
+  build:
+    name: ${{ matrix.tag }}
+    needs: plan
+    # A re-run keeps the old plan, and its moving tags can be out of date.
+    if: needs.plan.outputs.builds != '[]' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    steps:
+      - *login
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          platforms: ${{ env.PLATFORMS }}
+          push: true
+          tags: ${{ matrix.tags }}
+          build-args: |
+            JAVA_VERSION=${{ matrix.java }}
+            UBUNTU_RELEASE=${{ matrix.ubuntu }}
+            ANDROID_CLI_VERSION=${{ matrix.android-cli }}
+            GITLAB_RUNNER_VERSION=v${{ matrix.runner }}
+            GIT_LFS_VERSION=${{ needs.plan.outputs.git-lfs-version }}
